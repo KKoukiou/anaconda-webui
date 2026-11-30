@@ -86,81 +86,68 @@ const getMountPointLabel = mountPoint => (
 // A device without a mount point is swap, which is excluded under that name.
 const getExcludeKey = device => device.mountPoint || device.format;
 
-// One empty list for every render. Passing a fresh [] would look like a change
-// to React and the previews would recompute on every render.
-const NO_MOUNT_POINTS = [];
-
-// Only a layout that excludes nothing shows what the scheme creates. The
-// user's own layout misses whatever they unchecked.
-const getOptionalMountPoints = ({ constraints, devices }) => {
-    const required = (constraints ?? []).map(constraint => constraint["mount-point"].v);
-    const inLayout = (devices ?? []).map(getExcludeKey);
-
-    return [...new Set(inLayout)]
-            .filter(mountPoint => !required.includes(mountPoint))
-            .sort();
-};
-
-// Run requests in order, so the user's layout is the last one configured.
-const useLayoutPreviews = ({ reclaimActions, requests }) => {
-    const [previews, setPreviews] = useState([]);
-    const computed = useRef(new Map());
-    const latestRequest = useRef(0);
+/* Returns the preview of the user's request (devices) and the mount points the
+ * scheme can create (created), which become the checkboxes.
+ *
+ * To learn which mount points the scheme can create, configure the request once
+ * with nothing excluded. Then configure the request itself, so the last configured
+ * partitioning is always the one that gets saved.
+ */
+const usePreview = ({ reclaimActions, request }) => {
+    const [preview, setPreview] = useState({ isLoading: true });
+    const createdByScheme = useRef({});
     const queue = useRef(Promise.resolve());
 
     useEffect(() => {
-        const requestId = ++latestRequest.current;
-        // A layout is only good for the request object it was computed from.
-        // Forget the ones that are not on screen anymore.
-        const current = new Set(requests.map(({ request }) => request));
-        for (const request of computed.current.keys()) {
-            if (!current.has(request)) {
-                computed.current.delete(request);
-            }
-        }
+        // Set once the request changes or the modal closes, the result is stale then.
+        let cancelled = false;
+        const excluded = request["excluded-mount-points"].v;
+        // Only the scheme and the file system decide which mount points are created.
+        const key = request["partitioning-scheme"].v + ":" + (request["file-system-type"]?.v ?? "");
 
-        const pending = requests.filter(({ request }) => !computed.current.has(request));
+        // Show the spinner, and the checkboxes when this scheme was seen before.
+        setPreview({ created: createdByScheme.current[key], isLoading: true });
 
-        // Show the computed layouts and the spinner for the ones that run again.
-        setPreviews(requests.map(({ id, request }) => (
-            computed.current.get(request) ?? { id, isLoading: true }
-        )));
-
-        // Nothing to run, the previews on screen stay.
-        if (pending.length === 0) {
-            return;
-        }
+        const configure = toConfigure => createPartitioningFromRequest({ configure: true, reclaimActions, request: toConfigure })
+                .then(({ layout }) => layout);
 
         const timer = setTimeout(() => {
+            // One partitioning at a time, so the newest request is also the last
+            // one announced by the backend as the current layout.
             queue.current = queue.current.catch(() => {}).then(async () => {
-                if (requestId !== latestRequest.current) {
+                if (cancelled) {
                     return;
                 }
 
-                for (const { id, request } of pending) {
-                    try {
-                        const { layout } = await createPartitioningFromRequest({ configure: true, reclaimActions, request });
-                        computed.current.set(request, { devices: layout, id, isLoading: false, request });
-                    } catch (error) {
-                        computed.current.set(request, { error, id, isLoading: false, request });
+                try {
+                    const isCached = !!createdByScheme.current[key];
+                    let devices;
+                    if (!isCached) {
+                        devices = await configure({ ...request, "excluded-mount-points": cockpit.variant("as", []) });
+                        createdByScheme.current[key] = [...new Set(devices.map(getExcludeKey))].sort();
                     }
-                }
-
-                if (requestId === latestRequest.current) {
-                    setPreviews(requests.map(({ id, request }) => (
-                        computed.current.get(request) ?? { id, isLoading: true }
-                    )));
+                    // With nothing excluded, the run above already is the user's request.
+                    if (isCached || excluded.length > 0) {
+                        devices = await configure(request);
+                    }
+                    if (!cancelled) {
+                        setPreview({ created: createdByScheme.current[key], devices, isLoading: false });
+                    }
+                } catch (error) {
+                    if (!cancelled) {
+                        setPreview({ created: createdByScheme.current[key], error, isLoading: false });
+                    }
                 }
             });
         }, PREVIEW_DEBOUNCE_MS);
 
-        return () => clearTimeout(timer);
-    }, [reclaimActions, requests]);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [reclaimActions, request]);
 
-    // A request that changed has no preview yet, so the spinner shows right away.
-    return requests.map(({ id, request }) => (
-        previews.find(preview => preview.request === request) ?? { id, isLoading: true }
-    ));
+    return preview;
 };
 
 const SelectField = ({ id, label, onChange, options, value }) => {
@@ -265,20 +252,6 @@ const ConfigureModal = ({ initialConfig, initialRequest, onCancel, onSave, recla
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState();
 
-    // Mount points each scheme creates, cached so switching does not reuse the
-    // list of the previous scheme.
-    const [mountPointsByScheme, setMountPointsByScheme] = useState({});
-    const mountPointsKnown = Object.hasOwn(mountPointsByScheme, config.scheme);
-    const optionalMountPoints = mountPointsByScheme[config.scheme] ?? NO_MOUNT_POINTS;
-
-    // Excluding a mount point this scheme does not create changes nothing.
-    const hasEffectiveExclusions = config.excluded.some(
-        mountPoint => optionalMountPoints.includes(mountPoint)
-    );
-    // The layout without exclusions shows which mount points the scheme creates.
-    // It is needed while they are unknown, and to show what an exclusion dropped.
-    const needsBaseline = config.excluded.length > 0 && (!mountPointsKnown || hasEffectiveExclusions);
-
     const scheme = schemes.find(s => s.id === config.scheme);
     const hasFileSystemType = scheme?.hasFileSystemType ?? false;
     // Keep the exclusions this scheme ignores, a switch back may create them.
@@ -286,53 +259,11 @@ const ConfigureModal = ({ initialConfig, initialRequest, onCancel, onSave, recla
         () => getAutopartDBusRequest({ ...config, baseRequest: initialRequest, hasFileSystemType }),
         [config, hasFileSystemType, initialRequest]
     );
-    const baselineRequest = useMemo(
-        () => getAutopartDBusRequest({
-            baseRequest: initialRequest,
-            excluded: NO_MOUNT_POINTS,
-            fileSystem: config.fileSystem,
-            hasFileSystemType,
-            scheme: config.scheme,
-        }),
-        [config.fileSystem, config.scheme, hasFileSystemType, initialRequest]
-    );
-    const layoutId = "layout:" + config.scheme;
-    const baselineId = "baseline:" + config.scheme;
-    const requests = useMemo(
-        () => (needsBaseline
-            ? [{ id: baselineId, request: baselineRequest }, { id: layoutId, request }]
-            : [{ id: layoutId, request }]),
-        [baselineId, baselineRequest, layoutId, needsBaseline, request]
-    );
-    const previews = useLayoutPreviews({ reclaimActions, requests });
-    const layoutPreview = previews[previews.length - 1];
-    const baselinePreview = needsBaseline ? previews[0] : layoutPreview;
-    const { devices, error, isLoading: isPreviewLoading } = layoutPreview;
+    const { created, devices, error, isLoading } = usePreview({ reclaimActions, request });
 
-    // An ignored exclusion only leaves the preview once the mount points are known.
-    const isLoading = isPreviewLoading || (config.excluded.length > 0 && !mountPointsKnown);
-
-    useEffect(() => {
-        const expectedId = needsBaseline ? baselineId : layoutId;
-
-        // Previews from the previous request are still here, skip them.
-        if (baselinePreview.id !== expectedId) {
-            return;
-        }
-
-        if (baselinePreview.error) {
-            // No layout to read mount points from, treat the scheme as computed.
-            setMountPointsByScheme(previous => ({ ...previous, [config.scheme]: NO_MOUNT_POINTS }));
-            return;
-        }
-
-        if (!baselinePreview.devices) {
-            return;
-        }
-
-        const mountPoints = getOptionalMountPoints({ constraints, devices: baselinePreview.devices });
-        setMountPointsByScheme(previous => ({ ...previous, [config.scheme]: mountPoints }));
-    }, [baselineId, baselinePreview, config.scheme, constraints, layoutId, needsBaseline]);
+    // Mount points the platform needs to boot are not negotiable.
+    const required = (constraints ?? []).map(constraint => constraint["mount-point"].v);
+    const optionalMountPoints = (created ?? []).filter(mountPoint => !required.includes(mountPoint));
 
     const toggleMountPoint = (mountPoint, isCreated) => setConfig({
         ...config,
